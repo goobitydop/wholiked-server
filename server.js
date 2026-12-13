@@ -101,7 +101,7 @@ const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS;
 const signer = new TiktokService();
 const { JSDOM } = require(require.resolve("jsdom", { paths: [require.resolve("@tobyg74/tiktok-api-dl")] }));
 let signWin = null, signUses = 0;
-const signStats = { neufs: 0, relances: 0 }; // diagnostic
+const signStats = { neufs: 0, relances: 0, vides: 0 }; // diagnostic
 function dropSignWindow() { try { if (signWin) signWin.close(); } catch {} signWin = null; }
 function signWindow() {
   if (signWin && signUses < 1000) { signUses++; return signWin; } // renouvele de temps en temps : son etat interne ne grossit pas sans fin
@@ -136,7 +136,9 @@ async function fetchPage(path, qs, retry = true) {
     if (retry && st >= 400 && st < 500) return again(); // refus (4xx) : peut-etre la signature
     throw e; // delai depasse, panne TikTok : pas la faute du navigateur
   }
-  if (retry && (!data || typeof data !== "object")) return again(); // reponse vide ou page HTML : signature refusee ?
+  // Reponse vide ou page HTML : TikTok qui freine, ou republications cachees. Pas de relance : la nuit du 12/12, 1788 relances
+  // avec un navigateur neuf ont toutes repondu vide aussi (et doublaient les demandes pendant que TikTok freinait).
+  if (!data || typeof data !== "object") signStats.vides++;
   return data || {};
 }
 
@@ -343,6 +345,10 @@ const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
 // Envoi progressif : le lecteur recoit les premiers octets des qu'ils arrivent de TikTok (avant : il attendait le
 // telechargement complet, 5 a 15 s de plus sur la 1re video). Le fichier complet reste en memoire pour les autres joueurs.
 const vcache = new Map(); // slot -> entree (voir getVideo)
+// Videos trop grosses pour la memoire (jusqu'a 327 Mo vues la nuit du 12/12) : avant, chaque demande du lecteur refaisait
+// une verification chez TikTok avant le relais (45 fois pour la meme video). Lien de lecture TikTok -> lien a relayer
+// (pour une republication, celui de la page de la video : le lien de la liste est refuse par TikTok).
+const tooBig = new Map();
 let vbytes = 0;
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
 function getVideo(slot, v) {
@@ -365,6 +371,10 @@ function getVideo(slot, v) {
       headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
     });
     const total = +r.headers["content-length"] || 0;
+    if (r.status === 200 && total > VIDEO_MAX) { // trop grosse : les prochaines demandes partent directement en relais, avec ce lien
+      if (tooBig.size >= 500) tooBig.clear(); // shortcut: oubli en bloc, au pire une verification de plus chez TikTok par video
+      tooBig.set(v.play, { link, ck, ua });
+    }
     if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total || total > VIDEO_MAX) {
       r.data.destroy(); throw new Error(`pas servable (${r.status}, ${total} o)`);
     }
@@ -425,8 +435,8 @@ async function video(slot, req, res) {
   const v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
   markPlayed(v.id);
-  const entry = getVideo(slot, v);
-  if (await entry.ready) {
+  const entry = tooBig.has(v.play) ? null : getVideo(slot, v);
+  if (entry && (await entry.ready)) {
     const size = entry.size;
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
     const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
@@ -442,9 +452,10 @@ async function video(slot, req, res) {
     return;
   }
   // trop grosse ou echec du cache : relais direct comme avant
-  const up = await axios.get(v.play, {
+  const src = tooBig.get(v.play) || { link: v.play, ck: COOKIE, ua: UA };
+  const up = await axios.get(src.link, {
     responseType: "stream", timeout: 20000, validateStatus: () => true,
-    headers: { "user-agent": UA, cookie: COOKIE, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
+    headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
   });
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
   for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
@@ -629,7 +640,7 @@ function diagLine() {
   reqCount = {};
   server.getConnections((err, socks) => console.log(
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
-    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances profils=${profiles.size}` +
+    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
 }
