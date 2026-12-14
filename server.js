@@ -183,17 +183,20 @@ async function fetchList(kind, id, secUid) {
   return out;
 }
 
-// Plafond de qualite : 1080p, 60 i/s, 6 Mb/s (largement assez pour un ecran VRChat).
-// TikTok sert d'habitude du H.264 540-720p a ~1 Mb/s ; certaines videos "original" montent a 15-24 Mb/s (40 Mo et plus).
-// Au-dessus du plafond : version H.264 plus legere si TikTok en propose une, sinon la video reste telle quelle.
-const CAP_BPS = 6e6;
+// Qualite : le lecteur du monde affiche 720p au plus (maximumResolution 720), donc on vise 720p / 3 Mb/s ;
+// a defaut 1080p / 6 Mb/s. TikTok sert d'habitude du H.264 540-720p a ~1 Mb/s ; certaines videos "original" montent
+// a 15-24 Mb/s sans version plus legere : le lecteur VRChat recevait les premieres images puis calait (debit trop haut
+// pour le serveur et les joueurs). Celles-la sont ecartees du tirage (pick -> null) : rien a convertir, rien a relayer.
+const CAPS = [[720, 3e6], [1080, 6e6]];
 function pick(vi) {
-  const ok = (w, h, fps, br) => Math.min(w || 0, h || 0) <= 1080 && !(fps > 60) && !(br > CAP_BPS);
-  if (ok(vi.width, vi.height, 0, vi.bitrate)) return { play: vi.playAddr };
-  const alt = (vi.bitrateInfo || [])
-    .filter((b) => b.CodecType === "h264" && b.PlayAddr && (b.PlayAddr.UrlList || []).length && ok(b.PlayAddr.Width, b.PlayAddr.Height, b.BitrateFPS, b.Bitrate))
-    .sort((a, b) => b.Bitrate - a.Bitrate)[0];
-  return { play: alt ? alt.PlayAddr.UrlList[0] : vi.playAddr };
+  const fits = (w, h, fps, br, dim, bps) => Math.min(w || 0, h || 0) <= dim && !(fps > 60) && !(br > bps);
+  const alts = (vi.bitrateInfo || []).filter((b) => b.CodecType === "h264" && b.PlayAddr && (b.PlayAddr.UrlList || []).length);
+  for (const [dim, bps] of CAPS) {
+    if (fits(vi.width, vi.height, 0, vi.bitrate, dim, bps)) return { play: vi.playAddr };
+    const alt = alts.filter((b) => fits(b.PlayAddr.Width, b.PlayAddr.Height, b.BitrateFPS, b.Bitrate, dim, bps)).sort((a, b) => b.Bitrate - a.Bitrate)[0];
+    if (alt) return { play: alt.PlayAddr.UrlList[0] };
+  }
+  return null;
 }
 
 // diagnostic visible sur la page d'accueil du serveur (aucune donnee sensible) : pages lues et raison de l'arret
@@ -238,7 +241,8 @@ function readList(kind, id, secUid, hit) {
       raw += (d.itemList || []).length;
       for (const v of d.itemList || []) if (v.video && v.video.playAddr && !seenIds.has(v.id)) {
         seenIds.add(v.id);
-        hit.list.push({ id: v.id, author: v.author.uniqueId, ...pick(v.video), viaPage: kind === "R" });
+        const pk = pick(v.video); // null : trop lourde, jamais tiree
+        if (pk) hit.list.push({ id: v.id, author: v.author.uniqueId, ...pk, viaPage: kind === "R" });
       }
       if (Date.now() - t0 >= FIRST_MS && hit.list.length) answer();
       if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
@@ -370,7 +374,7 @@ function getVideo(slot, v) {
     let link = v.play, ck = COOKIE, ua = UA;
     if (v.viaPage) { // republication : les liens de la liste sont refuses par TikTok (verifie), ceux de la page marchent
       const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
-      link = pick(d.itemInfo.itemStruct.video).play;
+      const vi = d.itemInfo.itemStruct.video; link = (pick(vi) || { play: vi.playAddr }).play;
       ck = COOKIE + (setc.length ? "; " + setc.join("; ") : ""); ua = PAGE_UA;
     }
     const r = await axios.get(link, {
@@ -460,10 +464,14 @@ async function video(slot, req, res) {
   }
   // trop grosse ou echec du cache : relais direct comme avant
   const src = tooBig.get(v.play) || { link: v.play, ck: COOKIE, ua: UA };
+  // delai sur la reponse seulement : le timeout d'axios est une inactivite de la connexion, et quand le lecteur lit
+  // lentement (pause du relais) il coupait la video en plein milieu
+  const ac = new AbortController(), wait = setTimeout(() => ac.abort(), 20000);
   const up = await axios.get(src.link, {
-    responseType: "stream", timeout: 20000, validateStatus: () => true,
+    responseType: "stream", signal: ac.signal, validateStatus: () => true,
     headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
   });
+  clearTimeout(wait);
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
   for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
   res.writeHead(up.status, h);
