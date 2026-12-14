@@ -611,22 +611,29 @@ async function inherit(base) {
     return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
   } catch (e) { return "pas de relais : " + String(e.message).slice(0, 60); }
 }
-// Synchro de l'historique "deja vues" avec l'autre serveur (PEER_URL = son adresse https) : toutes les 2 min,
-// on recupere ce qu'il a vu depuis la derniere fois. Meme route /state et meme cle que le relais : pas de nouveau pont.
-// L'autre serveur eteint : la requete echoue sans bruit et on reprend au prochain tour (rien n'est perdu, "since" ne bouge pas).
-let peerSince = Date.now() - NO_REPEAT_MS, peerState = "";
+// Synchro de l'historique "deja vues" avec les autres serveurs (PEER_URL = leurs adresses https, separees par des virgules) :
+// toutes les 2 min, on recupere ce que chacun a vu depuis la derniere fois. Meme route /state et meme cle que le relais.
+// Un serveur eteint : la requete echoue sans bruit et on reprend au prochain tour (rien n'est perdu, "since" ne bouge pas).
+// 1re copie = 30 jours (~2,3 Mo, de 9 a plus de 90 s via Funnel, mesure le 14/12) : 5 min max au lieu de 20 s, sinon elle
+// echouait toujours et "since" ne bougeait jamais. Ensuite, quelques Ko.
+const peers = new Map(); // adresse -> { since, busy }
 async function syncPeer(base) {
+  const p = peers.get(base) || { since: Date.now() - NO_REPEAT_MS, busy: false };
+  peers.set(base, p);
+  if (p.busy) return; // une copie lente ne se superpose pas a la suivante
+  p.busy = true;
   try {
     const asked = Date.now();
-    const { status, data } = await axios.get(base + "/state?k=" + encodeURIComponent(SYNC_KEY) + "&played=" + (peerSince - 10 * 60000), { timeout: 20000, validateStatus: () => true });
-    if (status !== 200 || !data || !Array.isArray(data.playedAt)) { peerState = "http " + status; return; }
+    const { status, data } = await axios.get(base + "/state?k=" + encodeURIComponent(SYNC_KEY) + "&played=" + (p.since - 10 * 60000), { timeout: 300000, validateStatus: () => true });
+    if (status !== 200 || !data || !Array.isArray(data.playedAt)) return;
     for (const [id, t] of data.playedAt) if (asked - t < NO_REPEAT_MS) markPlayed(id, t); // garde la date la plus recente
-    peerSince = asked; peerState = "OK " + data.playedAt.length;
-  } catch (e) { peerState = "injoignable"; }
+    p.since = asked;
+  } catch {} finally { p.busy = false; }
 }
-if (require.main === module && process.env.PEER_URL && SYNC_KEY) {
-  syncPeer(process.env.PEER_URL);
-  setInterval(() => syncPeer(process.env.PEER_URL), 2 * 60000).unref();
+const PEERS = (process.env.PEER_URL || "").split(",").map((u) => u.trim().replace(/\/+$/, "")).filter(Boolean);
+if (require.main === module && PEERS.length && SYNC_KEY) {
+  const all = () => PEERS.forEach(syncPeer);
+  all(); setInterval(all, 2 * 60000).unref();
 }
 // ---------- diagnostic (une ligne "diag" par minute dans le journal ; que des compteurs, aucun en-tete ni adresse) ----------
 // Type de client deduit du User-Agent, jamais enregistre tel quel. VRChat passe par 3 clients : textes (Unity),
@@ -672,4 +679,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
