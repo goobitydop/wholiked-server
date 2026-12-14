@@ -15,7 +15,7 @@ const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-
 const PORT = +process.env.PORT || 8787;
 const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 40;          // videos tirees au hasard par liste et par joueur (une partie fait au plus 30 manches)
-const MAX_FETCH = 300;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond)
+const MAX_FETCH = 200;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond) ; 300 -> 200 le 14/12 : un tiers de demandes en moins chez TikTok
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -138,7 +138,8 @@ async function fetchPage(path, qs, retry = true) {
   }
   // Reponse vide ou page HTML : TikTok qui freine, ou republications cachees. Pas de relance : la nuit du 12/12, 1788 relances
   // avec un navigateur neuf ont toutes repondu vide aussi (et doublaient les demandes pendant que TikTok freinait).
-  if (!data || typeof data !== "object") signStats.vides++;
+  // Les lectures en fond (joueurs deja servis) se mettent en pause 30 s : on laisse TikTok souffler.
+  if (!data || typeof data !== "object") { signStats.vides++; bgPauseUntil = Date.now() + 30000; }
   return data || {};
 }
 
@@ -147,25 +148,27 @@ async function fetchPage(path, qs, retry = true) {
 // Depuis Render, TikTok repond lentement (~10-15 s par page) et les pages se suivent (curseur = date) :
 // on repond au joueur apres FIRST_MS avec ce qu'on a, et la suite se charge en fond dans la meme liste.
 // Le monde redemande un tirage a chaque fin de partie : il pioche alors dans la liste complete.
-// Liste gardee 30 min : un joueur qui se re-inscrit (Retry, nouvelle partie) repond tout de suite
-// avec un nouveau tirage. Pas plus longtemps : les liens video de TikTok expirent.
+// Liste gardee 2 h : un joueur qui se re-inscrit (Retry, nouvelle partie) repond tout de suite avec un nouveau tirage.
+// 30 min -> 2 h le 14/12 : un joueur se reinscrit ~6 fois par nuit, 24 % de lectures TikTok en moins (nuit du 13/12 rejouee).
+// Les liens video des listes sont valables 48 h (mesure le 14/12).
+const LIST_TTL = 2 * 3600000;
 const FIRST_MS = +process.env.FIRST_MS || 12000; // le joueur attend au plus ~12 s (+ la page en cours)
 const BG_MAX_MS = 180000;     // chargement en fond : 3 min max
 const lists = new Map(); // kind+id -> { t, list }
 // Une liste (~300 liens TikTok) pese plusieurs centaines de Ko : l'ancien plafond de 2000 listes depassait la memoire
-// de Node (~520 Mo) -> 3 plantages la nuit du 10/12 (970 pseudos). On jette les listes perimees (> 30 min, liens expires)
-// et on en garde 500 au plus, les plus anciennes partant d'abord.
-const LISTS_MAX = 500;
+// de Node (~520 Mo) -> 3 plantages la nuit du 10/12 (970 pseudos). On jette les listes perimees (> LIST_TTL)
+// et on en garde 1200 au plus (pic de la nuit du 13/12 avec 2 h : 1208 ; ~200 videos par liste, tas limite a 1200 Mo).
+const LISTS_MAX = 1200;
 function keepList(key, hit) {
   const now = Date.now();
-  for (const [k, h] of lists) if (now - h.t > 30 * 60000) lists.delete(k);
+  for (const [k, h] of lists) if (now - h.t > LIST_TTL) lists.delete(k);
   lists.delete(key); lists.set(key, hit); // en fin de Map : la plus recente
   for (const k of lists.keys()) { if (lists.size <= LISTS_MAX) break; lists.delete(k); }
 }
 async function fetchList(kind, id, secUid) {
   const key = kind + id;
   let hit = lists.get(key);
-  if (!hit || Date.now() - hit.t > 30 * 60000) {
+  if (!hit || Date.now() - hit.t > LIST_TTL) {
     hit = { t: Date.now(), list: [] };
     await readList(kind, id, secUid, hit); // rend la main apres la 1re salve ; la liste continue de grandir
     if (hit.list.length) keepList(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
@@ -207,7 +210,7 @@ let reading = 0; // listes en cours de lecture chez TikTok (diagnostic)
 // retombe a 58 Mo une fois finies. Chaque joueur recoit sa 1re reponse sans attendre ; la SUITE de la lecture (pages en
 // fond) passe par une file : 6 au plus en meme temps.
 const BG_READS = 6;
-let bgActive = 0; const bgQueue = [];
+let bgActive = 0, bgPauseUntil = 0; const bgQueue = [];
 const bgAcquire = () => bgActive < BG_READS ? (bgActive++, Promise.resolve()) : new Promise((r) => bgQueue.push(r));
 function bgRelease() { const next = bgQueue.shift(); if (next) next(); else bgActive--; }
 function readList(kind, id, secUid, hit) {
@@ -219,8 +222,10 @@ function readList(kind, id, secUid, hit) {
   let bg = false, tBg = 0; // tBg : debut de la suite en fond (l'attente dans la file ne compte pas dans BG_MAX_MS)
   const timer = setTimeout(() => { if (hit.list.length) answer(); }, FIRST_MS);
   (async () => {
-    for (; page < 16 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : ~12 pages pour en avoir 300
+    let retried = false;
+    for (; page < 16 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : ~8 pages pour en avoir 200
       if (answered && !bg) { await bgAcquire(); bg = true; tBg = Date.now(); } // joueur deja servi : la suite attend son tour
+      if (bg && bgPauseUntil > Date.now()) await new Promise((r) => setTimeout(r, bgPauseUntil - Date.now())); // TikTok freine
       if (Date.now() - (bg ? tBg : t0) >= BG_MAX_MS) { why = "temps"; break; }
       const qs = kind === "L"
         ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
@@ -228,6 +233,8 @@ function readList(kind, id, secUid, hit) {
       let d;
       try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
       catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { clearTimeout(timer); note(kind, 0, 0, 0, why, t0); return answer(e); } break; } // refus TikTok : on garde les pages deja lues
+      // reponse vide en fond : la meme page est redemandee une fois apres la pause, au lieu de couper la liste
+      if (bg && d.statusCode === undefined && !retried) { retried = true; page--; continue; }
       raw += (d.itemList || []).length;
       for (const v of d.itemList || []) if (v.video && v.video.playAddr && !seenIds.has(v.id)) {
         seenIds.add(v.id);
