@@ -361,7 +361,17 @@ const vcache = new Map(); // slot -> entree (voir getVideo)
 // (pour une republication, celui de la page de la video : le lien de la liste est refuse par TikTok).
 const tooBig = new Map();
 let vbytes = 0;
+// Garde-fou : les videos sorties du cache mais encore en envoi restent en memoire (2,5 Go au plantage du 15/12). Au-dela de 1,5 Go
+// de videos en memoire, les nouvelles sont relayees directement (presque rien en memoire) au lieu d'etre chargees en entier.
+const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
+// Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
+async function videoLink(v) {
+  if (!v.viaPage) return { link: v.play, ck: COOKIE, ua: UA };
+  const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
+  const vi = d.itemInfo.itemStruct.video;
+  return { link: (pick(vi) || { play: vi.playAddr }).play, ck: COOKIE + (setc.length ? "; " + setc.join("; ") : ""), ua: PAGE_UA };
+}
 function getVideo(slot, v) {
   const e = vcache.get(slot);
   if (e && e.play === v.play && !e.failed) { vcache.delete(slot); vcache.set(slot, e); return e; } // plus recent en dernier
@@ -371,12 +381,7 @@ function getVideo(slot, v) {
   entry.wake = () => { const w = entry.waiters; entry.waiters = []; w.forEach((f) => f()); };
   entry.more = () => new Promise((r) => entry.waiters.push(r));
   entry.ready = (async () => { // resolu quand la taille est connue (ou echec)
-    let link = v.play, ck = COOKIE, ua = UA;
-    if (v.viaPage) { // republication : les liens de la liste sont refuses par TikTok (verifie), ceux de la page marchent
-      const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
-      const vi = d.itemInfo.itemStruct.video; link = (pick(vi) || { play: vi.playAddr }).play;
-      ck = COOKIE + (setc.length ? "; " + setc.join("; ") : ""); ua = PAGE_UA;
-    }
+    const { link, ck, ua } = await videoLink(v);
     const r = await axios.get(link, {
       responseType: "stream", timeout: 30000, validateStatus: () => true,
       headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
@@ -389,8 +394,11 @@ function getVideo(slot, v) {
     if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total || total > VIDEO_MAX) {
       r.data.destroy(); throw new Error(`pas servable (${r.status}, ${total} o)`);
     }
-    entry.buf = Buffer.allocUnsafe(total); entry.size = total; vbytes += total;
-    for (const k of vcache.keys()) { if (vbytes <= CACHE_MAX) break; if (k !== slot) dropVideo(k); }
+    entry.buf = Buffer.allocUnsafe(total); entry.size = total;
+    // Sortie du cache pendant son chargement : elle n'y compte plus. Avant, elle restait comptee pour toujours ; la nuit du
+    // 14/12 le compteur est monte a 2,8 Go pour 5 videos, le cache se vidait a chaque demande, tout etait retelecharge -> plantage.
+    if (vcache.get(slot) === entry) vbytes += total;
+    for (const [k, o] of vcache) { if (vbytes <= CACHE_MAX) break; if (k !== slot && o.size) dropVideo(k); } // size 0 = en chargement : rien a liberer
     // TikTok qui se tait en plein envoi : sans ce delai, la video et les joueurs qui l'attendent restaient en memoire pour toujours
     let idle; const arm = () => { clearTimeout(idle); idle = setTimeout(() => r.data.destroy(new Error("TikTok muet 30 s")), 30000); };
     arm();
@@ -446,8 +454,14 @@ async function video(slot, req, res) {
   const v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
   markPlayed(v.id);
-  const entry = tooBig.has(v.play) ? null : getVideo(slot, v);
-  if (entry && (await entry.ready)) {
+  const cached = vcache.get(slot);
+  const full = !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX;
+  const entry = tooBig.has(v.play) || full ? null : getVideo(slot, v);
+  const ready = entry && (await entry.ready);
+  // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video
+  // en memoire (108 envois fantomes pour 8 connexions le matin du 15/12).
+  if (res.destroyed) return;
+  if (ready) {
     const size = entry.size;
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
     const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
@@ -463,7 +477,7 @@ async function video(slot, req, res) {
     return;
   }
   // trop grosse ou echec du cache : relais direct comme avant
-  const src = tooBig.get(v.play) || { link: v.play, ck: COOKIE, ua: UA };
+  const src = tooBig.get(v.play) || (full ? await videoLink(v) : { link: v.play, ck: COOKIE, ua: UA });
   // delai sur la reponse seulement : le timeout d'axios est une inactivite de la connexion, et quand le lecteur lit
   // lentement (pause du relais) il coupait la video en plein milieu
   const ac = new AbortController(), wait = setTimeout(() => ac.abort(), 20000);
@@ -472,6 +486,7 @@ async function video(slot, req, res) {
     headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
   });
   clearTimeout(wait);
+  if (res.destroyed) return up.data.destroy(); // parti pendant l'attente
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
   for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
   res.writeHead(up.status, h);
