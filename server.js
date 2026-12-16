@@ -20,6 +20,9 @@ const SLOTS = +process.env.SLOTS || 4096; // doit egaler le nombre d'URL /v/N pr
 // passaient a la video d'un autre joueur (~18 % des manches d'une partie de 8 min ; 0 % avec 25 et le recyclage ci-dessous).
 const PER_LIST = 25;
 const MAX_FETCH = 200;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond) ; 300 -> 200 le 14/12 : un tiers de demandes en moins chez TikTok
+// LIKES_SCAN_MAX=400 : sonder plus de likes en fond, sans garder davantage de liens en memoire.
+const scanMax = Number(process.env.LIKES_SCAN_MAX);
+const LIKES_SCAN_MAX = Number.isInteger(scanMax) ? Math.min(480, Math.max(MAX_FETCH, scanMax)) : MAX_FETCH;
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -249,6 +252,10 @@ const bgAcquire = () => bgActive < BG_READS ? (bgActive++, Promise.resolve()) : 
 function bgRelease() { const next = bgQueue.shift(); if (next) next(); else bgActive--; }
 function readList(kind, id, secUid, hit, getPage) {
   const seenIds = new Set(), nc = { images: 0, lourde: 0 };
+  const limit = kind === "L" ? LIKES_SCAN_MAX : MAX_FETCH;
+  const deep = limit > MAX_FETCH;
+  const cursors = new Set();
+  let playable = 0;
   let cursor = 0, raw = 0, page = 0, why = "max", answered = false, ok, ko, firstAt = 0;
   const ready = new Promise((res, rej) => { ok = res; ko = rej; });
   const answer = (err) => { if (answered) return; answered = true; firstAt = hit.list.length; err ? ko(err) : ok(); };
@@ -257,7 +264,7 @@ function readList(kind, id, secUid, hit, getPage) {
   const timer = setTimeout(() => { if (hit.list.length) answer(); }, FIRST_MS);
   (async () => {
     let retried = false;
-    for (; page < 16 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : ~8 pages pour en avoir 200
+    for (; page < 16 && seenIds.size < limit; page++) {
       if (answered && !bg) { await bgAcquire(); bg = true; tBg = Date.now(); } // joueur deja servi : la suite attend son tour
       if (bg && bgPauseUntil > Date.now()) await new Promise((r) => setTimeout(r, bgPauseUntil - Date.now())); // TikTok freine
       if (Date.now() - (bg ? tBg : t0) >= BG_MAX_MS) { why = "temps"; break; }
@@ -271,17 +278,27 @@ function readList(kind, id, secUid, hit, getPage) {
       if (bg && d.statusCode === undefined && !retried) { retried = true; page--; continue; }
       raw += (d.itemList || []).length;
       for (const v of d.itemList || []) {
+        if (deep && seenIds.size >= limit) break;
         const it = seenIds.has(v.id) ? null : listItem(v, kind === "R");
         if (!it) continue;
         seenIds.add(v.id);
         if (it.conv) nc[it.conv]++;
-        if (!it.conv || ffmpegOk) hit.list.push(it);
+        if (it.conv && !ffmpegOk) continue;
+        // Echantillonnage par reservoir : chaque video lisible garde la meme chance, quelle que soit sa page.
+        playable++;
+        if (!deep || playable <= MAX_FETCH) hit.list.push(it);
+        else {
+          const i = crypto.randomInt(playable);
+          if (i < MAX_FETCH) hit.list[i] = it;
+        }
       }
-      if (Date.now() - t0 >= FIRST_MS && hit.list.length) answer();
+      if ((Date.now() - t0 >= FIRST_MS || (deep && seenIds.size >= MAX_FETCH)) && hit.list.length) answer();
       if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
         why = `fin(hasMore=${!!d.hasMore},n=${(d.itemList || []).length},status=${d.statusCode})`;
         page++; break;
       }
+      if (cursors.has(String(d.cursor))) { why = "curseur repete"; page++; break; }
+      cursors.add(String(d.cursor));
       cursor = d.cursor;
     }
     clearTimeout(timer);
