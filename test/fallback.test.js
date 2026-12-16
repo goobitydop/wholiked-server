@@ -9,6 +9,8 @@ const path = require("node:path");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wholiked-"));
 process.env.STATE_DIRECTORY = dir;
 process.env.TT_COOKIE = "test";
+process.env.SLOTS = "4096";
+process.env.FFMPEG = path.join(dir, "absent");
 process.env.NO_PROXY = "127.0.0.1";
 const { server, take, jobs, convReady, convTune } = require("../server");
 
@@ -109,4 +111,22 @@ test("un joueur seul conserve sa remplaçante en cas d'échec", async () => {
   const slot = take(image("10006", clip("20006")));
   conversion("10006")("ko");
   assert.deepEqual(await read(slot), [200, "20006"]);
+});
+
+test("douze lecteurs reçoivent le même clip de secours", async () => {
+  const v = image("10007", clip("20007"));
+  const slot = take(v);
+  assert.equal(take({ ...v }), slot);
+  convTune({ wait: 3000, live: 1000 });
+  const finish = conversion(v.id);
+  let count = 0;
+  function onRequest() {
+    if (++count === 12) finish("ko");
+  }
+  server.on("request", onRequest);
+  try {
+    const results = await Promise.all(Array.from({ length: 12 }, (_, i) => read(slot, "192.0.2." + (i + 1))));
+    for (const result of results) assert.deepEqual(result, [200, "20007"]);
+    assert.equal(take(v.alt), slot);
+  } finally { server.off("request", onRequest); }
 });
