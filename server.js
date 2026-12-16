@@ -41,6 +41,12 @@ const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 const slotUse = new Map(); // numero -> derniere utilisation, du plus ancien au plus recent : le plus ancien est recycle en premier
 for (let i = 0; i < SLOTS; i++) slotUse.set(i, 0);
 const touch = (s) => { slotUse.delete(s); slotUse.set(s, Date.now()); };
+const slotReaders = new Map(); // numero -> reponses /v encore ouvertes, y compris les demandes Range simultanees
+const BUSY = "Pas assez de numeros disponibles, reessaie dans un instant";
+function recyclable() {
+  for (const entry of slotUse) if (!slotReaders.has(entry[0])) return entry;
+  throw new Error(BUSY);
+}
 let slotAge = Infinity; // diagnostic : plus jeune numero recycle depuis la derniere ligne diag
 // Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
 // l'historique "deja passee" du monde, tenu par numero de slot, la reconnait.
@@ -53,12 +59,12 @@ const take = (v) => {
   if (current && current.id === v.id) {
     // Le monde ne connait que le numero : la remplacante doit convenir a tous les tirages qui l'ont recu.
     const alt = current.alt?.id === v.alt?.id ? v.alt : undefined;
-    if (settling.has(current)) current.alt = alt;
+    if (slotReaders.has(old) || settling.has(current)) current.alt = alt;
     else slots[old] = v.conv ? { ...v, alt } : v;
     touch(old);
     return old;
   }
-  const [s, used] = slotUse.entries().next().value;
+  const [s, used] = recyclable();
   slotAge = Math.min(slotAge, Date.now() - used); touch(s);
   if (slots[s] && slotOf.get(slots[s].id) === s) slotOf.delete(slots[s].id);
   slots[s] = v.conv ? { ...v } : v; slotOf.set(v.id, s);
@@ -384,6 +390,9 @@ async function user(pseudo) {
     fetchList("L", uid, secUid), // refus TikTok -> "ERROR" (Reessayer), pas "likes prives"
     fetchList("R", uid, secUid).catch(() => []),
   ]);
+  // Un tirage ne doit pas recycler ses propres numeros, meme si les autres sont tous occupes.
+  const needed = new Set([...likes, ...reposts].filter((v) => !slotReaders.has(slotOf.get(v.id))).map((v) => v.id));
+  if (needed.size + slotReaders.size > SLOTS) throw new Error(BUSY);
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${reposts.length ? "OK" : "NONE"}`];
   for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
   for (const v of reposts) out.push(`F|${take(v)}|${v.author}`);
@@ -847,7 +856,15 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(await userOnce(pseudo));
     }
-    if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
+    if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) {
+      const slot = +arg;
+      slotReaders.set(slot, (slotReaders.get(slot) || 0) + 1);
+      res.once("close", () => {
+        const left = slotReaders.get(slot) - 1;
+        if (left) slotReaders.set(slot, left); else slotReaders.delete(slot);
+      });
+      return await video(slot, req, res);
+    }
     if (kind === "state") return sendState(req, res);
     if (kind === "warm") return sendWarm(req, res);
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
