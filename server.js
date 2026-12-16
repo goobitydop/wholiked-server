@@ -74,8 +74,12 @@ function markPlayed(id, t = Date.now()) {
 }
 function savePlayed() {
   if (!playedDirty) return;
-  playedDirty = false;
-  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); memState = "OK"; }
+  try {
+    fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt]));
+    fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE);
+    playedDirty = false;
+    memState = "OK";
+  }
   catch (e) { memState = "KO " + (e.code || "?"); console.error("sauvegarde historique impossible :", e.message); }
 }
 // Etat de la memoire sur disque, affiche dans le menu debug du monde (ligne 4 "MEM:") : OK si le dossier est inscriptible
