@@ -856,14 +856,26 @@ function sendState(req, res) {
   }
   const fresh = [...lists].filter(([, h]) => Date.now() - h.t < 30 * 60000);
   res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify({ boot: BOOT, nextSlot: slotUse.keys().next().value, slots, playedAt: [...playedAt], lists: fresh }));
+  res.end(JSON.stringify({ boot: BOOT, nextSlot: slotUse.keys().next().value, slotUse: [...slotUse], slots, playedAt: [...playedAt], lists: fresh }));
+}
+function restoreSlotUse(order, nextSlot) {
+  const valid = (i) => Number.isInteger(i) && i >= 0 && i < SLOTS;
+  const usage = (e) => Array.isArray(e) && e.length === 2 && valid(e[0]) && Number.isSafeInteger(e[1]) && e[1] >= 0;
+  if (Array.isArray(order) && order.length === SLOTS && order.every(usage) && new Map(order).size === SLOTS) {
+    slotUse.clear();
+    for (const [i, t] of order) slotUse.set(i, t);
+    return;
+  }
+  // Ancien serveur ou ordre incomplet : seul le premier numero a recycler est connu.
+  const first = valid(nextSlot) ? nextSlot : 0;
+  for (let i = 0; i < SLOTS; i++) touch((first + i) % SLOTS);
 }
 async function inherit(base) {
   try {
     const { status, data: s } = await axios.get(base + "/state?k=" + STATE_KEY, { timeout: 20000, validateStatus: () => true });
     if (status !== 200 || !s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return "aucun etat (http " + status + ")";
     s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
-    for (let i = 0; i < SLOTS; i++) touch(((s.nextSlot | 0) + i) % SLOTS); // nextSlot = le plus ancien
+    restoreSlotUse(s.slotUse, s.nextSlot);
     for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
     for (const [k, h] of s.lists || []) keepList(k, h);
     BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
