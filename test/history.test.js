@@ -26,7 +26,7 @@ function page(n, cursor = n + 1) {
   return { statusCode: 0, itemList, hasMore: true, cursor };
 }
 
-test("les anciennes pages arrivent après la réponse, sans agrandir le cache", async (t) => {
+test("les anciennes pages arrivent après la réponse, sans agrandir le cache", { timeout: 5000 }, async (t) => {
   let calls = 0, resume;
   const pending = new Promise((resolve) => { resume = resolve; });
   const getPage = async () => {
@@ -68,6 +68,20 @@ test("les republications conservent la profondeur actuelle", async () => {
   const draw = await fetchList("R", "3", "", async () => page(n++));
   assert.equal(n, 7);
   assert.equal(draw.length, 25);
+  assert.equal(draw.total, 210);
+});
+
+test("sans vidéo lisible, la recherche approfondie ne prolonge pas l'inscription", async () => {
+  await convReady;
+  let n = 0;
+  const draw = await fetchList("L", "5", "", async () => {
+    const data = page(n++);
+    for (const v of data.itemList) v.imagePost = {};
+    return data;
+  });
+  assert.equal(n, 7);
+  assert.equal(draw.total, 0);
+  assert.deepEqual(bgNow(), [0, 0]);
 });
 
 test("un refus sur une page ancienne préserve les vidéos déjà disponibles", async () => {
