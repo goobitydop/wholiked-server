@@ -398,7 +398,7 @@ let vbytes = 0;
 // Garde-fou : les videos sorties du cache mais encore en envoi restent en memoire (2,5 Go au plantage du 15/12). Au-dela de 1,5 Go
 // de videos en memoire, les nouvelles sont relayees directement (presque rien en memoire) au lieu d'etre chargees en entier.
 const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
-const isVideo = (h) => /^(video\/[^;\s]+|application\/octet-stream)(?:\s*;|$)/i.test(h["content-type"] || "");
+const isVideo = (h) => /^(video\/[^;\s]+|(?:application|binary)\/octet-stream)(?:\s*;|$)/i.test(h["content-type"] || "");
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
 // Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
 async function videoLink(v) {
@@ -689,19 +689,21 @@ function sendWarm(req, res) {
   res.end(WARM.subarray(start, end + 1));
 }
 
-function validPartial(range, h) {
+function partialLength(range, h) {
   const asked = /^bytes=(\d*)-(\d*)$/i.exec(range || "");
   const got = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(h["content-range"] || "");
-  if (!asked || !got) return false;
+  if (!asked || !got) return 0;
   const start = +got[1], end = +got[2], size = +got[3];
-  if (end < start || (got[3] !== "*" && end >= size)) return false;
-  if (h["content-length"] && +h["content-length"] !== end - start + 1) return false;
-  if (asked[1]) return start === +asked[1] && (!asked[2] || end <= +asked[2]);
-  return got[3] !== "*" && start === Math.max(0, size - +asked[2]) && end === size - 1;
+  const n = end - start + 1;
+  if (n <= 0 || (got[3] !== "*" && end >= size)) return 0;
+  if (h["content-length"] && +h["content-length"] !== n) return 0;
+  if (asked[1]) return start === +asked[1] && (!asked[2] || end <= +asked[2]) ? n : 0;
+  return got[3] !== "*" && start === Math.max(0, size - +asked[2]) && end === size - 1 ? n : 0;
 }
 
 let relays = 0; // relais directs en cours (videos trop grosses pour la memoire)
 async function video(slot, req, res) {
+  res.setHeader("cache-control", "no-store"); // le meme numero peut servir une autre video
   // joueur qui ne lit plus rien pendant 90 s (connexion decrochee sans fermeture) : on coupe, la video est liberee
   res.setTimeout(90000, () => res.destroy());
   let v = slots[slot];
@@ -760,19 +762,29 @@ async function video(slot, req, res) {
     if (up.status === 416 && up.headers["content-range"]) res.setHeader("content-range", up.headers["content-range"]);
     res.writeHead(up.status); return res.end();
   }
-  const partial = up.status === 206 && validPartial(range, up.headers);
-  if ((up.status !== 200 && !partial) || !isVideo(up.headers) || up.headers["content-length"] === "0") {
+  const rangeBytes = up.status === 206 ? partialLength(range, up.headers) : 0;
+  if ((up.status !== 200 && !rangeBytes) || !isVideo(up.headers) || up.headers["content-length"] === "0") {
     up.data.destroy();
     res.writeHead(502); return res.end();
   }
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
   if (up.headers["content-length"]) h["content-length"] = up.headers["content-length"];
-  if (partial) h["content-range"] = up.headers["content-range"];
+  if (rangeBytes) h["content-range"] = up.headers["content-range"];
   res.writeHead(up.status, h);
   if (req.method === "HEAD") { up.data.destroy(); return res.end(); }
   relays++;
   try {
-    await pipeline(up.data, res);
+    if (rangeBytes && !h["content-length"]) {
+      await pipeline(up.data, async function* (source) {
+        let left = rangeBytes;
+        for await (const chunk of source) {
+          left -= chunk.length;
+          if (left < 0) throw new Error("plage trop longue");
+          yield chunk;
+        }
+        if (left) throw new Error("plage incomplete");
+      }, res);
+    } else await pipeline(up.data, res);
     if (req.method === "GET" && up.data.readableDidRead) markPlayed(v.id);
   } finally { relays--; }
 }
