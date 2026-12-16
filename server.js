@@ -45,14 +45,23 @@ let slotAge = Infinity; // diagnostic : plus jeune numero recycle depuis la dern
 // Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
 // l'historique "deja passee" du monde, tenu par numero de slot, la reconnait.
 const slotOf = new Map(); // id TikTok -> slot
+const settling = new WeakMap(); // video du slot -> choix en cours, commun au prechargement et aux lecteurs
 const held = (v) => { const s = slots[slotOf.get(v.id)]; return !!s && s.id === v.id; };
 const take = (v) => {
   const old = slotOf.get(v.id);
-  if (old !== undefined && slots[old] && slots[old].id === v.id) { slots[old] = v; touch(old); return old; }
+  const current = slots[old];
+  if (current && current.id === v.id) {
+    // Le monde ne connait que le numero : la remplacante doit convenir a tous les tirages qui l'ont recu.
+    const alt = current.alt?.id === v.alt?.id ? v.alt : undefined;
+    if (settling.has(current)) current.alt = alt;
+    else slots[old] = v.conv ? { ...v, alt } : v;
+    touch(old);
+    return old;
+  }
   const [s, used] = slotUse.entries().next().value;
   slotAge = Math.min(slotAge, Date.now() - used); touch(s);
   if (slots[s] && slotOf.get(slots[s].id) === s) slotOf.delete(slots[s].id);
-  slots[s] = v; slotOf.set(v.id, s);
+  slots[s] = v.conv ? { ...v } : v; slotOf.set(v.id, s);
   return s;
 };
 // Videos lues recemment (toutes instances) : evitees pendant NO_REPEAT_MS dans les nouveaux tirages.
@@ -583,22 +592,30 @@ async function convImages(v, dir, signal) {
 // Video a convertir demandee par un joueur : on attend qu'elle soit prete. Si elle echoue ou tarde, une autre video du meme
 // joueur (alt) prend ce numero pour tout le monde : la manche reste juste, et le monde n'affiche pas l'auteur.
 // Une seule adresse = l'hote qui precharge : on a le temps. Deux adresses = la manche est a l'ecran : on n'attend presque plus.
-async function settle(slot, v, ip, res) {
+function settle(slot, v, ip, res) {
   const j = convert(v);
   j.ips.add(ip); if (j.ips.size > 1 && !j.live) j.live = Date.now();
-  while (!j.state && !res.destroyed) {
-    const left = v.alt ? Math.min(j.t0 + tune.wait, j.live ? j.live + tune.live : Infinity) - Date.now() : 1000;
-    if (left <= 0) break;
+  const pending = settling.get(v);
+  if (pending) { pending.readers.push(res); return pending.done; }
+  const readers = [res];
+  const done = chooseVideo(slot, v, j, readers).finally(() => settling.delete(v));
+  settling.set(v, { readers, done });
+  return done;
+}
+async function chooseVideo(slot, v, j, readers) {
+  while (slots[slot] === v && readers.some((res) => !res.destroyed)) {
+    if (j.state === "ok") { j.used = Date.now(); return v; }
+    const left = Math.min(j.t0 + tune.wait, j.live ? j.live + tune.live : Infinity) - Date.now();
+    if (j.state === "ko" || left <= 0) {
+      if (!v.alt || held(v.alt)) return null;
+      slots[slot] = v.alt; slotOf.delete(v.id); slotOf.set(v.alt.id, slot);
+      convStats.remplacees++; j.skip = true;
+      if (v.conv === "lourde" && j.stop) j.stop.abort(); // les images, courtes, se terminent et resserviront
+      return v.alt;
+    }
     await Promise.race([j.done, sleep(Math.min(left, 500))]);
   }
-  if (j.state === "ok") j.used = Date.now();
-  if (j.state === "ok" || res.destroyed || !v.alt) return v;
-  if (slots[slot] && slots[slot].id === v.id) { // le 1er qui renonce remplace, les autres suivent
-    slots[slot] = v.alt; slotOf.delete(v.id); convStats.remplacees++; j.skip = true;
-    if (v.conv === "lourde" && j.stop) j.stop.abort(); // trop lente : elle libere la file et la connexion (les images, courtes, se terminent et resserviront)
-    if (!held(v.alt)) slotOf.set(v.alt.id, slot);
-  }
-  return slots[slot];
+  return null;
 }
 function getVideo(slot, v) {
   const e = vcache.get(slot);
@@ -616,8 +633,8 @@ function getVideo(slot, v) {
   };
   entry.ready = (async () => { // resolu quand la taille est connue (ou echec)
     if (v.conv) { // deja complete sur le disque
-      const j = convert(v); await j.done;
-      if (j.state !== "ok") throw new Error("conversion ratee");
+      const j = jobs.get(v.id);
+      if (j?.state !== "ok") throw new Error("conversion ratee");
       j.used = Date.now(); entry.buf = await fs.promises.readFile(j.file);
       entry.size = entry.got = entry.buf.length; entry.done = true; account();
       return true;
@@ -694,7 +711,11 @@ async function video(slot, req, res) {
   let v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
   touch(slot); // numero en cours d'utilisation : recycle en dernier
-  if (v.conv) v = await settle(slot, v, clientIp(req), res);
+  if (v.conv) {
+    v = await settle(slot, v, clientIp(req), res);
+    if (res.destroyed) return;
+    if (!v) { res.writeHead(404); return res.end(); }
+  }
   const cached = vcache.get(slot);
   const full = !v.conv && !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX;
   const entry = tooBig.has(v.play) || full ? null : getVideo(slot, v);
