@@ -176,12 +176,12 @@ function keepList(key, hit) {
   lists.delete(key); lists.set(key, hit); // en fin de Map : la plus recente
   for (const k of lists.keys()) { if (lists.size <= LISTS_MAX) break; lists.delete(k); }
 }
-async function fetchList(kind, id, secUid) {
+async function fetchList(kind, id, secUid, getPage = fetchPage) {
   const key = kind + id;
   let hit = lists.get(key);
   if (!hit || Date.now() - hit.t > LIST_TTL) {
     hit = { t: Date.now(), list: [] };
-    await readList(kind, id, secUid, hit); // rend la main apres la 1re salve ; la liste continue de grandir
+    await readList(kind, id, secUid, hit, getPage); // rend la main apres la 1re salve ; la liste continue de grandir
     if (hit.list.length) keepList(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
   }
   const list = [...hit.list];
@@ -247,7 +247,7 @@ const BG_READS = 6;
 let bgActive = 0, bgPauseUntil = 0; const bgQueue = [];
 const bgAcquire = () => bgActive < BG_READS ? (bgActive++, Promise.resolve()) : new Promise((r) => bgQueue.push(r));
 function bgRelease() { const next = bgQueue.shift(); if (next) next(); else bgActive--; }
-function readList(kind, id, secUid, hit) {
+function readList(kind, id, secUid, hit, getPage) {
   const seenIds = new Set(), nc = { images: 0, lourde: 0 };
   let cursor = 0, raw = 0, page = 0, why = "max", answered = false, ok, ko, firstAt = 0;
   const ready = new Promise((res, rej) => { ok = res; ko = rej; });
@@ -265,7 +265,7 @@ function readList(kind, id, secUid, hit) {
         ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
         : _getUserRepostsParams(secUid, cursor, 30);
       let d;
-      try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
+      try { d = await getPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
       catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { clearTimeout(timer); note(kind, 0, 0, 0, why, t0); return answer(e); } break; } // refus TikTok : on garde les pages deja lues
       // reponse vide en fond : la meme page est redemandee une fois apres la pause, au lieu de couper la liste
       if (bg && d.statusCode === undefined && !retried) { retried = true; page--; continue; }
