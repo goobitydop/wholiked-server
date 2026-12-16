@@ -267,6 +267,10 @@ function readList(kind, id, secUid, hit, getPage) {
       let d;
       try { d = await getPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
       catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { clearTimeout(timer); note(kind, 0, 0, 0, why, t0); return answer(e); } break; } // refus TikTok : on garde les pages deja lues
+      if (kind === "L" && page === 0) {
+        const valid = d?.itemList == null ? Number.isInteger(d?.statusCode) : Array.isArray(d.itemList);
+        if (!valid) throw new Error("Liste de likes illisible, reessaie dans un instant");
+      }
       // reponse vide en fond : la meme page est redemandee une fois apres la pause, au lieu de couper la liste
       if (bg && d.statusCode === undefined && !retried) { retried = true; page--; continue; }
       raw += (d.itemList || []).length;
