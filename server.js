@@ -3,6 +3,7 @@
 // GET /v/<slot>    -> flux mp4 de la video (proxy, Range supporte) pour le lecteur video VRChat
 // Le cookie du compte bot est lu dans cookie.txt (ou la variable TT_COOKIE). Jamais renvoye au client.
 const http = require("http");
+const { pipeline } = require("stream/promises");
 const fs = require("fs");
 const crypto = require("crypto");
 const https = require("https");
@@ -397,6 +398,7 @@ let vbytes = 0;
 // Garde-fou : les videos sorties du cache mais encore en envoi restent en memoire (2,5 Go au plantage du 15/12). Au-dela de 1,5 Go
 // de videos en memoire, les nouvelles sont relayees directement (presque rien en memoire) au lieu d'etre chargees en entier.
 const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
+const isVideo = (h) => /^(video\/[^;\s]+|application\/octet-stream)(?:\s*;|$)/i.test(h["content-type"] || "");
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
 // Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
 async function videoLink(v) {
@@ -628,11 +630,14 @@ function getVideo(slot, v) {
       headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
     });
     const total = +r.headers["content-length"] || 0;
-    if (r.status === 200 && total > VIDEO_MAX) { // trop grosse : les prochaines demandes partent directement en relais, avec ce lien
+    if (r.status === 200 && isVideo(r.headers) && total > VIDEO_MAX) { // hors cache, mais pas un echec de lecture
       if (tooBig.size >= 500) tooBig.clear(); // shortcut: oubli en bloc, au pire une verification de plus chez TikTok par video
       tooBig.set(v.play, { link, ck, ua });
+      r.data.destroy();
+      if (vcache.get(slot) === entry) dropVideo(slot);
+      return false;
     }
-    if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total || total > VIDEO_MAX) {
+    if (r.status !== 200 || !isVideo(r.headers) || !total) {
       r.data.destroy(); throw new Error(`pas servable (${r.status}, ${total} o)`);
     }
     entry.buf = Buffer.allocUnsafe(total); entry.size = total; account();
@@ -657,7 +662,6 @@ function getVideo(slot, v) {
   return entry;
 }
 
-// envoie buf[start..end] au fur et a mesure de l'arrivee ; false si le telechargement a echoue en route
 const streaming = new Set(); // envois en cours (diagnostic : une video retenue par un envoi bloque reste en memoire)
 async function sendRange(entry, res, start, end) {
   let pos = start, closed = false;
@@ -666,12 +670,10 @@ async function sendRange(entry, res, start, end) {
   while (pos <= end && !closed) {
     const upto = Math.min(entry.got, end + 1);
     if (upto > pos) { const ok = res.write(entry.buf.subarray(pos, upto)); pos = upto; if (!ok) await new Promise((r) => { const f = () => { res.off("drain", f); res.off("close", f); r(); }; res.on("drain", f); res.on("close", f); }); continue; }
-    if (entry.failed) { streaming.delete(res); return false; }
+    if (entry.failed) return res.destroy();
     await entry.more();
   }
-  streaming.delete(res);
-  res.end();
-  return true;
+  if (!closed) res.end();
 }
 
 // video de rechauffe (1 s, noire, silencieuse, 2,7 Ko) : le monde la lit dans le lobby pour que le lecteur VRChat
@@ -685,6 +687,17 @@ function sendWarm(req, res) {
   if (start >= n || start > end) { res.writeHead(416, { "content-range": `bytes */${n}` }); return res.end(); }
   h["content-range"] = `bytes ${start}-${end}/${n}`; h["content-length"] = end - start + 1; res.writeHead(206, h);
   res.end(WARM.subarray(start, end + 1));
+}
+
+function validPartial(range, h) {
+  const asked = /^bytes=(\d*)-(\d*)$/i.exec(range || "");
+  const got = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(h["content-range"] || "");
+  if (!asked || !got) return false;
+  const start = +got[1], end = +got[2], size = +got[3];
+  if (end < start || (got[3] !== "*" && end >= size)) return false;
+  if (h["content-length"] && +h["content-length"] !== end - start + 1) return false;
+  if (asked[1]) return start === +asked[1] && (!asked[2] || end <= +asked[2]);
+  return got[3] !== "*" && start === Math.max(0, size - +asked[2]) && end === size - 1;
 }
 
 let relays = 0; // relais directs en cours (videos trop grosses pour la memoire)
@@ -702,10 +715,11 @@ async function video(slot, req, res) {
   // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video
   // en memoire (108 envois fantomes pour 8 connexions le matin du 15/12).
   if (res.destroyed) return;
+  const range = req.method === "GET" && req.headers.range;
   if (ready) {
     const size = entry.size;
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
-    const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(range || "");
     let start = 0, end = size - 1;
     if (m && (m[1] || m[2])) {
       start = m[1] ? +m[1] : Math.max(0, size - +m[2]); // "bytes=-N" = N derniers octets
@@ -714,30 +728,53 @@ async function video(slot, req, res) {
       h["content-range"] = `bytes ${start}-${end}/${size}`;
       h["content-length"] = end - start + 1; res.writeHead(206, h);
     } else { h["content-length"] = size; res.writeHead(200, h); }
-    if (await sendRange(entry, res, start, end)) markPlayed(v.id); // notee vue seulement si elle est bien partie (avant : des la demande, meme en cas d'echec)
-    else res.destroy(); // coupure TikTok en route : le lecteur reessaiera
-    return;
+    if (req.method === "HEAD") return res.end();
+    if (req.method === "GET") res.once("finish", () => markPlayed(v.id));
+    return sendRange(entry, res, start, end);
   }
   if (v.conv) { res.writeHead(404); return res.end(); } // ratee et sans remplacante
   // trop grosse ou echec du cache : relais direct comme avant
   const src = tooBig.get(v.play) || (full ? await videoLink(v) : { link: v.play, ck: COOKIE, ua: UA });
-  // delai sur la reponse seulement : le timeout d'axios est une inactivite de la connexion, et quand le lecteur lit
-  // lentement (pause du relais) il coupait la video en plein milieu
-  const ac = new AbortController(), wait = setTimeout(() => ac.abort(), 20000);
-  const up = await axios.get(src.link, {
-    responseType: "stream", signal: ac.signal, validateStatus: () => true,
-    headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
-  });
-  clearTimeout(wait);
+  if (res.destroyed) return;
+  // Le delai ne couvre que les en-tetes. Une pause du lecteur peut durer plus de 20 s.
+  const ac = new AbortController(), cancel = () => ac.abort(), wait = setTimeout(cancel, 20000);
+  res.once("close", cancel);
+  let up;
+  try {
+    up = await axios.get(src.link, {
+      responseType: "stream", signal: ac.signal, validateStatus: () => true,
+      headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(range ? { range } : {}) },
+    });
+  } catch (err) {
+    if (res.destroyed) return;
+    if (!ac.signal.aborted) throw err;
+    res.writeHead(504); return res.end();
+  } finally {
+    clearTimeout(wait);
+    res.off("close", cancel);
+  }
   if (res.destroyed) return up.data.destroy(); // parti pendant l'attente
-  if ([200, 206, 404, 410].includes(up.status)) markPlayed(v.id); // envoyee, ou retiree de TikTok (sinon elle serait retiree au sort sans arret)
+  if (up.status >= 400) {
+    up.data.destroy();
+    if (up.status === 404 || up.status === 410) markPlayed(v.id); // retiree de TikTok
+    if (up.status === 416 && up.headers["content-range"]) res.setHeader("content-range", up.headers["content-range"]);
+    res.writeHead(up.status); return res.end();
+  }
+  const partial = up.status === 206 && validPartial(range, up.headers);
+  if ((up.status !== 200 && !partial) || !isVideo(up.headers) || up.headers["content-length"] === "0") {
+    up.data.destroy();
+    res.writeHead(502); return res.end();
+  }
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
-  for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
+  if (up.headers["content-length"]) h["content-length"] = up.headers["content-length"];
+  if (partial) h["content-range"] = up.headers["content-range"];
   res.writeHead(up.status, h);
+  if (req.method === "HEAD") { up.data.destroy(); return res.end(); }
   relays++;
-  let done = false; const stop = () => { if (done) return; done = true; relays--; up.data.destroy(); };
-  res.on("close", stop); up.data.on("end", stop); up.data.on("error", stop); // joueur parti : on arrete aussi le telechargement TikTok
-  up.data.pipe(res);
+  try {
+    await pipeline(up.data, res);
+    if (req.method === "GET" && up.data.readableDidRead) markPlayed(v.id);
+  } finally { relays--; }
 }
 
 // pseudo demande, meme si le joueur a abime le lien dans VRChat : /u/x, /x, /u//x, /u/@x, /u/x/ -> "x" ; sinon null
@@ -831,6 +868,10 @@ const server = http.createServer(async (req, res) => {
     if (kind === "warm") return sendWarm(req, res);
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
+    if (kind === "v") {
+      if (res.destroyed || res.headersSent) return res.destroy();
+      res.writeHead(502); return res.end();
+    }
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
     res.end("ERROR\n" + String(e.message).slice(0, 900) + "\n"); // le monde ne lit que la 1re ligne
