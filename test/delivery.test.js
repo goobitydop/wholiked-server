@@ -10,6 +10,8 @@ const { setImmediate: tick } = require("node:timers/promises");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wholiked-"));
 process.env.STATE_DIRECTORY = dir;
 process.env.TT_COOKIE = "test";
+process.env.FFMPEG = path.join(dir, "ffmpeg-absent");
+process.env.SLOTS = "128";
 require("axios").defaults.proxy = false;
 const { server, convReady, take, playedAt, failedAt, relaysNow } = require("../server");
 
@@ -55,6 +57,7 @@ test("cache : HEAD ne compte pas comme lecture, puis GET sert les octets demande
     res.end("abcdef");
   });
   const head = await get(null, "HEAD");
+  assert.equal(head.headers.get("cache-control"), "no-store");
   assert.equal(head.headers.get("content-length"), "6");
   assert.equal(playedAt.has(id), false);
   assert.equal((await get("bytes=1-", "HEAD")).status, 200);
@@ -65,6 +68,7 @@ test("cache : HEAD ne compte pas comme lecture, puis GET sert les octets demande
   for (const [range, span, body] of [["bytes=1-3", "1-3", "bcd"], ["bytes=-2", "4-5", "ef"], ["bytes=3-", "3-5", "def"]]) {
     const r = await get(range);
     assert.equal(r.status, 206);
+    assert.equal(r.headers.get("cache-control"), "no-store");
     assert.equal(r.headers.get("content-range"), "bytes " + span + "/6");
     assert.equal(await r.text(), body);
   }
@@ -108,6 +112,7 @@ test("relais : HEAD ignore Range et seul le GET termine compte", async (t) => {
   assert.equal(failedAt.has(id), false);
   const r = await get("bytes=2-");
   assert.equal(r.status, 206);
+  assert.equal(r.headers.get("cache-control"), "no-store");
   assert.equal(r.headers.get("content-range"), "bytes 2-5/6");
   assert.equal(await r.text(), "cdef");
   assert.equal(playedAt.has(id), true);
@@ -149,6 +154,35 @@ test("une page HTML ne devient pas une video", async (t) => {
   assert.equal(await r.text(), "");
   assert.equal(playedAt.has(id), false);
 });
+
+test("une video binary/octet-stream reste lisible", async (t) => {
+  const { get } = await video(t, (req, res) => {
+    res.setHeader("content-type", "binary/octet-stream");
+    res.end("abcdef");
+  });
+  const r = await get();
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.equal(await r.text(), "abcdef");
+});
+
+for (const tail of ["", "cd", "cde"]) {
+  test("relais : 206 sans Content-Length, " + (2 + tail.length) + " octets pour 4 annonces", async (t) => {
+    let upstream;
+    const { id, get } = await relay(t, (req, res) => {
+      upstream = res;
+      res.writeHead(206, { "content-type": "video/mp4", "content-range": "bytes 0-3/6" });
+      res.write("ab");
+    });
+    const r = await get("bytes=0-3");
+    assert.equal(r.status, 206);
+    assert.equal(r.headers.get("content-range"), "bytes 0-3/6");
+    upstream.end(tail);
+    if (tail === "cd") assert.equal(await r.text(), "abcd");
+    else await assert.rejects(r.text(), { name: "TypeError" });
+    assert.equal(playedAt.has(id), tail === "cd");
+  });
+}
 
 for (const span of [null, "bytes 5-2/6", "bytes 2-6/6", "bytes 2-3/6"]) {
   test("relais : reponse 206 avec Content-Range absent ou incoherent (" + span + ")", async (t) => {
