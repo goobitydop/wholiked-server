@@ -397,6 +397,7 @@ let vbytes = 0;
 // Garde-fou : les videos sorties du cache mais encore en envoi restent en memoire (2,5 Go au plantage du 15/12). Au-dela de 1,5 Go
 // de videos en memoire, les nouvelles sont relayees directement (presque rien en memoire) au lieu d'etre chargees en entier.
 const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
+const isVideo = (h) => /^(video\/[^;\s]+|(?:application|binary)\/octet-stream)(?:\s*;|$)/i.test(h["content-type"] || "");
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
 // Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
 async function videoLink(v) {
@@ -409,6 +410,30 @@ async function pageItem(v) {
   const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
   if (!d.itemInfo || !d.itemInfo.itemStruct) { if (d.statusCode === 10204) markPlayed(v.id); throw new Error("illisible chez TikTok (" + d.statusCode + ")"); } // 10204 : supprimee ou privee, inutile de la reproposer
   return { it: d.itemInfo.itemStruct, ck: COOKIE + (setc.length ? "; " + setc.join("; ") : "") };
+}
+
+// Sans taille, il faut la fin du flux pour repondre aux Range. Ne retenir que les petites videos vite recues.
+const UNSIZED_MAX = 8 * 1024 * 1024;
+let pendingBytes = 0; // les flux sans taille en cours se partagent le budget d'une video
+async function readUnsized(stream) {
+  const chunks = [];
+  let size = 0, expired = false;
+  const timer = setTimeout(() => { expired = true; stream.destroy(); }, 1500);
+  try {
+    for await (const chunk of stream) {
+      if (size + chunk.length > UNSIZED_MAX || pendingBytes + chunk.length > VIDEO_MAX) return null;
+      chunks.push(chunk);
+      size += chunk.length; pendingBytes += chunk.length;
+    }
+    if (!size) throw new Error("video vide");
+    return Buffer.concat(chunks, size);
+  } catch (err) {
+    if (expired) return null;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    pendingBytes -= size;
+  }
 }
 
 // ---------- conversion (ffmpeg) : publications en images, et videos trop lourdes dont TikTok n'a pas de version legere ----------
@@ -627,6 +652,18 @@ function getVideo(slot, v) {
       responseType: "stream", timeout: 30000, validateStatus: () => true,
       headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
     });
+    if (r.status === 200 && isVideo(r.headers) && r.headers["content-length"] == null && !r.headers["content-range"]) {
+      entry.buf = await readUnsized(r.data);
+      if (!entry.buf) {
+        // Ne pas recommencer l'essai a chaque Range. Une lenteur passagere ne doit pas exclure la video durablement.
+        if (tooBig.size >= 500) tooBig.clear();
+        tooBig.set(v.play, { link, ck, ua, until: Date.now() + 30000 });
+        if (vcache.get(slot) === entry) dropVideo(slot);
+        return false;
+      }
+      entry.size = entry.got = entry.buf.length; entry.done = true; account();
+      return true;
+    }
     const total = +r.headers["content-length"] || 0;
     if (r.status === 200 && total > VIDEO_MAX) { // trop grosse : les prochaines demandes partent directement en relais, avec ce lien
       if (tooBig.size >= 500) tooBig.clear(); // shortcut: oubli en bloc, au pire une verification de plus chez TikTok par video
@@ -697,6 +734,7 @@ async function video(slot, req, res) {
   if (v.conv) v = await settle(slot, v, clientIp(req), res);
   const cached = vcache.get(slot);
   const full = !v.conv && !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX;
+  if (tooBig.get(v.play)?.until <= Date.now()) tooBig.delete(v.play);
   const entry = tooBig.has(v.play) || full ? null : getVideo(slot, v);
   const ready = entry && (await entry.ready);
   // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video

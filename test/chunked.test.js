@@ -22,7 +22,7 @@ test.after(() => { close(server); fs.rmSync(dir, { recursive: true, force: true 
 
 async function source(t, serve) {
   let hits = 0;
-  const origin = http.createServer((req, res) => serve(res, ++hits));
+  const origin = http.createServer((req, res) => serve(res, ++hits, req));
   const play = await listen(origin);
   t.after(() => close(origin));
   const video = { id: String(++id), play: play + "/" + id };
@@ -61,9 +61,26 @@ test("sans taille, 12 lecteurs partagent la même source, y compris en Range", a
   assert.equal(failedAt.has(v.id), false);
 });
 
+for (const [status, headers] of [[206, chunked], [200, { ...chunked, "content-type": "text/html" }],
+  [200, { ...chunked, "content-range": "bytes 0-2/6" }]]) {
+  test("pas de cache pour " + status + " " + (headers["content-range"] || headers["content-type"]), async (t) => {
+    const v = await source(t, (res, n) => {
+      res.writeHead(n === 1 ? status : 200, n === 1 ? headers : chunked);
+      res.end(n === 1 ? "abc" : "abcdef");
+    });
+    assert.equal(await (await v.get()).text(), "abcdef");
+    assert.equal(v.hits(), 2);
+    assert.equal(vcache.has(v.slot), false);
+  });
+}
+
 for (const mode of ["vide", "coupé", "trop gros", "bloqué"]) {
   test("flux " + mode + " sans taille : le relais ne sert aucun fragment du cache", async (t) => {
-    const v = await source(t, (res, n) => {
+    const v = await source(t, (res, n, req) => {
+      if (req.headers.range === "bytes=1-") {
+        res.writeHead(206, { ...chunked, "content-range": "bytes 1-5/6" });
+        return res.end("elais");
+      }
       res.writeHead(200, chunked);
       if (n > 1) return res.end("relais");
       if (mode === "vide") return res.end();
@@ -73,6 +90,12 @@ for (const mode of ["vide", "coupé", "trop gros", "bloqué"]) {
     assert.equal(await (await v.get()).text(), "relais");
     assert.equal(v.hits(), 2);
     assert.equal(vcache.has(v.slot), false);
-    assert.equal(failedAt.has(v.id), mode === "vide" || mode === "coupé");
+    const broken = mode === "vide" || mode === "coupé";
+    assert.equal(failedAt.has(v.id), broken);
+    if (!broken) {
+      assert.equal(await (await v.get("bytes=1-")).text(), "elais");
+      assert.equal(v.hits(), 3);
+      assert.equal(vcache.has(v.slot), false);
+    }
   });
 }
