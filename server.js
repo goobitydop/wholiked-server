@@ -292,7 +292,10 @@ function readList(kind, id, secUid, hit, getPage) {
           if (i < MAX_FETCH) hit.list[i] = it;
         }
       }
-      if ((Date.now() - t0 >= FIRST_MS || (deep && seenIds.size >= MAX_FETCH)) && hit.list.length) answer();
+      if (deep && seenIds.size >= MAX_FETCH) {
+        if (!hit.list.length) { why = "aucune video lisible"; page++; break; }
+        answer();
+      } else if (Date.now() - t0 >= FIRST_MS && hit.list.length) answer();
       if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
         why = `fin(hasMore=${!!d.hasMore},n=${(d.itemList || []).length},status=${d.statusCode})`;
         page++; break;
